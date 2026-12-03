@@ -28,3 +28,6 @@ Thumbs.db
 
 # Personnal project files and guidelines
 perso_avancement_projet/
+
+# Eviter les fichiers lourds
+outputs/
