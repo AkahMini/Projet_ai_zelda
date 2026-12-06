@@ -1,8 +1,8 @@
-
 import gymnasium as gym
 from gymnasium import spaces
 import numpy as np
 from collections import deque
+
 
 """
 Link :
@@ -16,26 +16,16 @@ Type	    PV	Vitesse	Dégâts	Particularité
 Classique	3	1	    1	    Comportement standard
 Rapide	    2	2	    1	    Peut parcourir deux cases par tour
 Résistant	5	1	    1	    Nécessite davantage d'attaques
-
-
-
-9 valeurs d'observations :
-
-Indice	Information
-0	    Position X de Link
-1   	Position Y de Link
-2	    Position X de l'ennemi 1
-3	    Position Y de l'ennemi 1
-4   	Position X de l'ennemi 2
-5	    Position Y de l'ennemi 2
-6   	PV de Link
-7	    PV de l'ennemi 1
-8	    PV de l'ennemi 2
-
 """
 
+
 class ZeldaMultiCombatEnv(gym.Env):
-    """Combat contre plusieurs types d'ennemis mobiles et agressifs."""
+    """Combat contre plusieurs types d'ennemis mobiles et agressifs.
+
+    En mode randomize_layout=True, chaque reset génère une arène déterministe
+    à partir de la seed : obstacles aléatoires, départ de Link aléatoire et
+    positions ennemies accessibles, avec une distance minimale de départ.
+    """
 
     TYPE_ENCODING = {
         "classic": [1.0, 0.0, 0.0],
@@ -53,24 +43,48 @@ class ZeldaMultiCombatEnv(gym.Env):
         n_enemies=3,
         heal_on_kill=2,
         enemy_types=None,
+        randomize_layout=False,
+        n_random_obstacles=8,
+        min_player_exits=2,
+        min_enemy_distance=4,
+        min_enemy_separation=3,
+        max_layout_attempts=500,
     ):
         super().__init__()
 
         self.grid_size = int(grid_size)
-        self.obstacles = {
+        self.base_obstacles = {
             (int(cell[0]), int(cell[1])) for cell in (obstacles or set())
         }
+        self.obstacles = set(self.base_obstacles)
+
         self.max_steps = int(max_steps)
         self.player_max_hp = int(player_max_hp)
         self.enemy_max_hp = int(enemy_max_hp)
         self.heal_on_kill = int(heal_on_kill)
 
+        self.randomize_layout = bool(randomize_layout)
+        self.n_random_obstacles = int(n_random_obstacles)
+        self.min_player_exits = int(min_player_exits)
+        self.min_enemy_distance = int(min_enemy_distance)
+        self.min_enemy_separation = int(min_enemy_separation)
+        self.max_layout_attempts = int(max_layout_attempts)
+
+        #pas obligatoire mais évite les problèmes
         if self.grid_size < 2:
             raise ValueError("grid_size doit être supérieur ou égal à 2.")
         if self.player_max_hp <= 0 or self.enemy_max_hp <= 0:
             raise ValueError("Les PV maximum doivent être positifs.")
         if self.max_steps <= 0 or self.heal_on_kill < 0:
             raise ValueError("max_steps doit être positif et heal_on_kill non négatif.")
+        if self.n_random_obstacles < 0:
+            raise ValueError("n_random_obstacles ne peut pas être négatif.")
+        if self.min_player_exits < 1:
+            raise ValueError("min_player_exits doit être au moins égal à 1.")
+        if self.min_enemy_distance < 1 or self.min_enemy_separation < 1:
+            raise ValueError("Les distances minimales doivent être positives.")
+        if self.max_layout_attempts <= 0:
+            raise ValueError("max_layout_attempts doit être positif.")
 
         # Types d'ennemis par défaut : n_enemies ennemis classiques.
         if enemy_types is None:
@@ -118,7 +132,12 @@ class ZeldaMultiCombatEnv(gym.Env):
 
         # Observation : Link (2), positions ennemies (2*n), PV Link (1),
         # PV ennemis (n), types one-hot (3*n) => 3 + 6*n valeurs.
-        observation_size = 3 + 6 * self.n_enemies
+        # On rajoute aussi 
+        observation_size = (
+            3
+            + 6 * self.n_enemies
+            + self.grid_size * self.grid_size
+        )
         self.observation_space = spaces.Box(
             low=0.0,
             high=1.0,
@@ -133,7 +152,196 @@ class ZeldaMultiCombatEnv(gym.Env):
         self.steps = 0
 
     # ------------------------------------------------------------------
-    # Recherche de chemin BFS
+    # Outils de grille : voisins et distances BFS
+    # ------------------------------------------------------------------
+
+    def _grid_neighbors(self, cell, blocked):
+        """Retourne les voisins accessibles d'une case."""
+        x, y = cell
+        neighbors = []
+
+        for delta in self.action_deltas.values():
+            next_cell = (x + int(delta[0]), y + int(delta[1]))
+            nx, ny = next_cell
+
+            if not (0 <= nx < self.grid_size and 0 <= ny < self.grid_size):
+                continue
+            if next_cell in blocked:
+                continue
+
+            neighbors.append(next_cell)
+
+        return neighbors
+
+    def _grid_distances(self, start, blocked):
+        """Calcule les distances BFS depuis start dans une grille donnée."""
+        start = tuple(int(v) for v in start)
+        blocked = set(blocked)
+        blocked.discard(start)
+
+        distances = {start: 0}
+        queue = deque([start])
+
+        while queue:
+            current = queue.popleft()
+
+            for next_cell in self._grid_neighbors(current, blocked):
+                if next_cell in distances:
+                    continue
+
+                distances[next_cell] = distances[current] + 1
+                queue.append(next_cell)
+
+        return distances
+
+    # ------------------------------------------------------------------
+    # Génération d'une arène aléatoire mais structurellement valide
+    # ------------------------------------------------------------------
+
+    def _generate_random_layout(self):
+        """Génère obstacles et positions avec contraintes de connectivité.
+
+        Les cases libres restent dans une seule composante connexe.
+        Link a plusieurs sorties. Chaque ennemi est placé à distance de Link
+        et à distance des autres ennemis.
+        """
+        all_cells = [
+            (x, y)
+            for x in range(self.grid_size)
+            for y in range(self.grid_size)
+        ]
+
+        if len(self.base_obstacles) >= len(all_cells):
+            raise ValueError("Tous les emplacements de la grille sont bloqués.")
+
+        obstacle_candidates = [
+            cell for cell in all_cells if cell not in self.base_obstacles
+        ]
+
+        if self.n_random_obstacles > len(obstacle_candidates):
+            raise ValueError("Trop d'obstacles demandés pour cette grille.")
+
+        for _attempt in range(self.max_layout_attempts):
+            if self.n_random_obstacles:
+                selected_indices = self.np_random.choice(
+                    len(obstacle_candidates),
+                    size=self.n_random_obstacles,
+                    replace=False,
+                )
+                random_obstacles = {
+                    obstacle_candidates[int(i)] for i in selected_indices
+                }
+            else:
+                random_obstacles = set()
+
+            candidate_obstacles = self.base_obstacles | random_obstacles
+            free_cells = [
+                cell for cell in all_cells if cell not in candidate_obstacles
+            ]
+
+            if len(free_cells) < self.n_enemies + 1:
+                continue
+
+            # Vérifier que toutes les cases libres appartiennent au même
+            # composant : aucune zone ne doit être isolée par les murs.
+            connectivity = self._grid_distances(free_cells[0], candidate_obstacles)
+            if len(connectivity) != len(free_cells):
+                continue
+
+            # Link ne démarre pas dans une impasse : au moins 2 sorties.
+            player_candidates = [
+                cell for cell in free_cells
+                if len(self._grid_neighbors(cell, candidate_obstacles))
+                >= self.min_player_exits
+            ]
+
+            if not player_candidates:
+                continue
+
+            # Essayer les départs dans un ordre aléatoire reproductible.
+            player_order = self.np_random.permutation(len(player_candidates))
+
+            for player_index in player_order:
+                player_start = player_candidates[int(player_index)]
+                distances_from_player = self._grid_distances(
+                    player_start, candidate_obstacles
+                )
+
+                # Les ennemis ne doivent pas apparaître immédiatement au
+                # contact de Link et doivent avoir au moins une sortie.
+                enemy_candidates = [
+                    cell for cell in free_cells
+                    if cell != player_start
+                    and distances_from_player.get(cell, -1) >= self.min_enemy_distance
+                    and len(self._grid_neighbors(cell, candidate_obstacles)) >= 1
+                ]
+
+                if len(enemy_candidates) < self.n_enemies:
+                    continue
+
+                enemy_order = self.np_random.permutation(len(enemy_candidates))
+                selected_enemies = []
+                distance_maps = {}
+
+                # Placer les ennemis à une distance minimale les uns des autres.
+                for candidate_index in enemy_order:
+                    candidate = enemy_candidates[int(candidate_index)]
+
+                    if candidate not in distance_maps:
+                        distance_maps[candidate] = self._grid_distances(
+                            candidate, candidate_obstacles
+                        )
+
+                    separated = all(
+                        distance_maps[candidate].get(other, -1)
+                        >= self.min_enemy_separation
+                        for other in selected_enemies
+                    )
+
+                    if separated:
+                        selected_enemies.append(candidate)
+
+                    if len(selected_enemies) == self.n_enemies:
+                        break
+
+                if len(selected_enemies) != self.n_enemies:
+                    continue
+
+                # Vérifier que chaque ennemi conserve un chemin vers Link
+                # lorsque les autres ennemis occupent leur case de départ.
+                paths_exist = True
+                for enemy_index, enemy_cell in enumerate(selected_enemies):
+                    other_enemy_cells = {
+                        cell for j, cell in enumerate(selected_enemies)
+                        if j != enemy_index
+                    }
+                    blocked = candidate_obstacles | other_enemy_cells
+                    reachable = self._grid_distances(enemy_cell, blocked)
+
+                    if player_start not in reachable:
+                        paths_exist = False
+                        break
+
+                if not paths_exist:
+                    continue
+
+                # Layout validé : appliquer la nouvelle arène.
+                self.obstacles = set(candidate_obstacles)
+                self.player_pos = np.array(player_start, dtype=np.int32)
+                self.enemy_positions = [
+                    np.array(cell, dtype=np.int32)
+                    for cell in selected_enemies
+                ]
+                return
+
+        raise RuntimeError(
+            "Impossible de générer une arène valide après "
+            f"{self.max_layout_attempts} tentatives. Réduis le nombre "
+            "d'obstacles ou les distances minimales."
+        )
+
+    # ------------------------------------------------------------------
+    # Recherche de chemin BFS utilisée pendant le combat
     # ------------------------------------------------------------------
 
     def _find_path(self, start, goal, blocked_cells=None):
@@ -147,7 +355,6 @@ class ZeldaMultiCombatEnv(gym.Env):
         if blocked_cells is not None:
             blocked.update(blocked_cells)
 
-        # Le départ et la destination doivent rester accessibles.
         blocked.discard(start)
         blocked.discard(goal)
 
@@ -157,16 +364,8 @@ class ZeldaMultiCombatEnv(gym.Env):
         while queue and goal not in previous:
             current = queue.popleft()
 
-            for delta in self.action_deltas.values():
-                next_cell = (
-                    current[0] + int(delta[0]),
-                    current[1] + int(delta[1]),
-                )
-                x, y = next_cell
-
-                if not (0 <= x < self.grid_size and 0 <= y < self.grid_size):
-                    continue
-                if next_cell in blocked or next_cell in previous:
+            for next_cell in self._grid_neighbors(current, blocked):
+                if next_cell in previous:
                     continue
 
                 previous[next_cell] = current
@@ -247,8 +446,7 @@ class ZeldaMultiCombatEnv(gym.Env):
 
         path = self._find_path(enemy_pos, self.player_pos, blocked)
 
-        # Un chemin de longueur 2 signifie que l'ennemi est déjà adjacent.
-        # On garde toujours au moins une case entre l'ennemi et Link.
+        # Garder au moins une case entre l'ennemi et Link.
         if len(path) <= 2:
             return 0
 
@@ -315,6 +513,17 @@ class ZeldaMultiCombatEnv(gym.Env):
                 float(position[1] / max_coord),
             ])
 
+        # Carte binaire des obstacles
+        # 1 = obstacle, 0 = case libre
+
+        obstacle_map = [
+            1.0 if (x, y) in self.obstacles else 0.0
+            for x in range(self.grid_size)
+            for y in range(self.grid_size)
+        ]
+
+        obs.extend(obstacle_map)
+
         obs.append(float(self.player_hp / self.player_max_hp))
 
         for i, hp in enumerate(self.enemy_hps):
@@ -326,34 +535,13 @@ class ZeldaMultiCombatEnv(gym.Env):
         return np.asarray(obs, dtype=np.float32)
 
     # ------------------------------------------------------------------
-    # Cases accessibles pour placer les ennemis
+    # Cases accessibles
     # ------------------------------------------------------------------
 
     def _get_reachable_cells(self):
         start = tuple(int(v) for v in self.player_pos)
-        queue = deque([start])
-        visited = {start}
-
-        while queue:
-            current = queue.popleft()
-
-            for delta in self.action_deltas.values():
-                next_cell = (
-                    current[0] + int(delta[0]),
-                    current[1] + int(delta[1]),
-                )
-                x, y = next_cell
-
-                if not (0 <= x < self.grid_size and 0 <= y < self.grid_size):
-                    continue
-                if next_cell in self.obstacles or next_cell in visited:
-                    continue
-
-                visited.add(next_cell)
-                queue.append(next_cell)
-
-        visited.remove(start)
-        return sorted(visited)
+        distances = self._grid_distances(start, self.obstacles)
+        return sorted(cell for cell in distances if cell != start)
 
     # ------------------------------------------------------------------
     # Réinitialisation
@@ -362,31 +550,34 @@ class ZeldaMultiCombatEnv(gym.Env):
     def reset(self, seed=None, options=None):
         super().reset(seed=seed)
 
-        self.player_pos = np.array([0, 0], dtype=np.int32)
-        if tuple(self.player_pos) in self.obstacles:
-            raise ValueError("La position initiale de Link est un obstacle.")
-
         self.player_hp = self.player_max_hp
         self.enemy_hps = self.enemy_max_hps.copy()
         self.steps = 0
 
-        reachable_cells = self._get_reachable_cells()
-        if len(reachable_cells) < self.n_enemies:
-            raise ValueError(
-                "Pas assez de cases accessibles pour placer les ennemis."
+        if self.randomize_layout:
+            self._generate_random_layout()
+        else:
+            self.obstacles = set(self.base_obstacles)
+            self.player_pos = np.array([0, 0], dtype=np.int32)
+
+            if tuple(self.player_pos) in self.obstacles:
+                raise ValueError("La position initiale de Link est un obstacle.")
+
+            reachable_cells = self._get_reachable_cells()
+            if len(reachable_cells) < self.n_enemies:
+                raise ValueError(
+                    "Pas assez de cases accessibles pour placer les ennemis."
+                )
+
+            selected_indices = self.np_random.choice(
+                len(reachable_cells),
+                size=self.n_enemies,
+                replace=False,
             )
-
-        selected_indices = self.np_random.choice(
-            len(reachable_cells),
-            size=self.n_enemies,
-            replace=False,
-        )
-        selected_cells = [reachable_cells[int(i)] for i in selected_indices]
-
-        # L'ordre de cette liste correspond à l'ordre de enemy_types.
-        self.enemy_positions = [
-            np.array(cell, dtype=np.int32) for cell in selected_cells
-        ]
+            selected_cells = [reachable_cells[int(i)] for i in selected_indices]
+            self.enemy_positions = [
+                np.array(cell, dtype=np.int32) for cell in selected_cells
+            ]
 
         observation = self._get_obs()
         info = {
@@ -396,6 +587,8 @@ class ZeldaMultiCombatEnv(gym.Env):
             "enemy_positions": [
                 tuple(int(v) for v in pos) for pos in self.enemy_positions
             ],
+            "player_pos": tuple(int(v) for v in self.player_pos),
+            "obstacles": sorted(self.obstacles),
             "success": False,
         }
         return observation, info

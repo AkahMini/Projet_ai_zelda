@@ -14,15 +14,7 @@ from src.environment.zelda_multi_combat_env import ZeldaMultiCombatEnv
 # ==========================================
 
 def make_multi_combat_env():
-    """Crée un combat contre trois ennemis différents."""
-
-    navigation_env = ZeldaEnv(
-        grid_size=8,
-        max_steps=100
-    )
-
-    obstacles = set(navigation_env.obstacles)
-    navigation_env.close()
+    """Crée un combat dans une arène générée aléatoirement."""
 
     enemy_types = [
         {
@@ -47,14 +39,23 @@ def make_multi_combat_env():
 
     env = ZeldaMultiCombatEnv(
         grid_size=8,
-        obstacles=obstacles,
+        obstacles=None,
         max_steps=100,
         player_max_hp=8,
         heal_on_kill=2,
-        enemy_types=enemy_types
+        enemy_types=enemy_types,
+
+        # Génération aléatoire de l'arène
+        randomize_layout=True,
+        n_random_obstacles=8,
+        min_player_exits=2,
+        min_enemy_distance=4,
+        min_enemy_separation=3,
+        max_layout_attempts=500
     )
 
     return env
+
 
 
 # ==========================================
@@ -88,7 +89,7 @@ def train_ppo(total_timesteps=300_000, seed=123, ent_coef=0.03):
     Path("models").mkdir(parents=True, exist_ok=True)
 
     model_path = (
-        f"models/maskable_ppo_typed_combat_seed_{seed}"
+        f"models/maskable_ppo_typed_map_1m_seed_{seed}"
     )
 
     model.save(model_path)
@@ -356,8 +357,9 @@ def evaluate_ppo(
 
 if __name__ == "__main__":
 
+    """
     model = train_ppo(
-        total_timesteps=500_000,
+        total_timesteps=1_000_000,
         seed=123,
         ent_coef=0.03
     )
@@ -368,3 +370,24 @@ if __name__ == "__main__":
         seed=1000,
         deterministic=False
     )
+    """
+    
+    
+    
+    model = MaskablePPO.load(
+            "models/maskable_ppo_typed_map_1m_seed_123",
+            device="cpu"
+        )
+
+
+    for seed in [2000, 3000, 4000, 5000, 6000]:
+
+        print(f"\n===== ÉVALUATION SEED {seed} =====")
+
+        evaluate_ppo(
+            model,
+            n_episodes=100,
+            seed=seed,
+            deterministic=False
+        )
+    

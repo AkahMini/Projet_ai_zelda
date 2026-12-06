@@ -45,7 +45,8 @@ check_env(env)
 
 observation, info = env.reset(seed=123)
 
-assert observation.shape == (21,)
+assert observation.shape == (85,)
+assert env.observation_space.shape == (85,)
 assert len(env.enemy_positions) == 3
 assert len(env.enemy_hps) == 3
 

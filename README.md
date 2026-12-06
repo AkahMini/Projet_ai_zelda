@@ -317,7 +317,7 @@ Des graphiques seront ajoutés progressivement afin de visualiser les performanc
 
 ---
 
-## 🛠️ Installation
+## Installation
 
 ### Prérequis
 

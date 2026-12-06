@@ -17,21 +17,20 @@ import numpy as np
 import torch
 from sb3_contrib import MaskablePPO
 
-from src.environment.zelda_env import ZeldaEnv
 from src.environment.zelda_multi_combat_env import ZeldaMultiCombatEnv
 
 
 # ============================================================
-# CONFIGURATION À ADAPTER EN FCT DU MODELE
+# CONFIGURATION À ADAPTER
 # ============================================================
 
-# mettre le chemin d'un multi combat agent 
-MODEL_PATH = Path("models/maskable_ppo_typed_combat_seed_123")
+MODEL_PATH = Path("models/maskable_ppo_typed_random_layout_seed_123")
 
-# "win" : chercher une victoire ; "loss" : chercher une défaite ; "any" : prendre le premier épisode simulé.
-TARGET_OUTCOME = "loss"
+# "win" : chercher une victoire ; "loss" : chercher une défaite ; "any" :
+# prendre le premier épisode simulé.
+TARGET_OUTCOME = "win"
 
-BASE_SEED = 1000
+BASE_SEED = 2000
 MAX_ATTEMPTS = 300
 POLICY_RANDOM_SEED = 700
 DETERMINISTIC = False
@@ -79,11 +78,7 @@ TYPE_STYLE = {
 
 
 def make_visualization_env():
-    """Reconstruit exactement la configuration du multi-combat typé."""
-
-    navigation_env = ZeldaEnv(grid_size=8, max_steps=100)
-    obstacles = set(navigation_env.obstacles)
-    navigation_env.close()
+    """Reconstruit la configuration avec arène aléatoire du multi-combat typé."""
 
     enemy_types = [
         {"name": "classic", "max_hp": 3, "speed": 1, "damage": 1},
@@ -93,11 +88,17 @@ def make_visualization_env():
 
     return ZeldaMultiCombatEnv(
         grid_size=8,
-        obstacles=obstacles,
+        obstacles=None,
         max_steps=100,
         player_max_hp=8,
         heal_on_kill=2,
         enemy_types=enemy_types,
+        randomize_layout=True,
+        n_random_obstacles=8,
+        min_player_exits=2,
+        min_enemy_distance=4,
+        min_enemy_separation=3,
+        max_layout_attempts=500,
     )
 
 
