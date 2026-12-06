@@ -24,11 +24,11 @@ from src.environment.zelda_multi_combat_env import ZeldaMultiCombatEnv
 # CONFIGURATION À ADAPTER
 # ============================================================
 
-MODEL_PATH = Path("models/maskable_ppo_typed_random_layout_seed_123")
+MODEL_PATH = Path("models/maskable_ppo_typed_map_1m_seed_123")
 
 # "win" : chercher une victoire ; "loss" : chercher une défaite ; "any" :
 # prendre le premier épisode simulé.
-TARGET_OUTCOME = "win"
+TARGET_OUTCOME = "loss"
 
 BASE_SEED = 2000
 MAX_ATTEMPTS = 300
